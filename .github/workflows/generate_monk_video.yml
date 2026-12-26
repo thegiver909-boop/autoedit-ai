@@ -3,7 +3,7 @@ name: AutoEdit AI - Monk Podcast Generator
 on:
   workflow_dispatch: {}
   schedule:
-    - cron: "0 3 * * *" # Runs once daily (adjust as needed)
+    - cron: "0 3 * * *"
 
 permissions:
   contents: read
@@ -14,9 +14,9 @@ jobs:
     steps:
       - name: Install system tools & Python packages
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
-          pip install --upgrade pip
-          pip install edge-tts google-genai requests
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install -q --upgrade pip
+          pip install -q edge-tts google-genai requests
 
       - name: Generate script, voiceover, video & upload to Supabase
         env:
@@ -26,7 +26,7 @@ jobs:
         run: |
           python3 - <<'EOF'
           import os, subprocess, asyncio, requests
-          from datetime import datetime
+          from datetime import datetime, timezone
           import edge_tts
           from google import genai
 
@@ -38,15 +38,23 @@ jobs:
               "apikey": SUPABASE_KEY,
           }
 
-          # 1. Download master_monk.png from Supabase Storage
-          img_url = f"{SUPABASE_URL}/storage/v1/object/authenticated/{BUCKET}/master_monk.png"
-          r = requests.get(img_url, headers=HEADERS, timeout=60)
-          if r.status_code != 200:
-              img_url = f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/master_monk.png"
-              r = requests.get(img_url, headers=HEADERS, timeout=60)
-          r.raise_for_status()
+          # 1. Get signed URL for private master_monk.png, then download
+          sign_res = requests.post(
+              f"{SUPABASE_URL}/storage/v1/object/sign/{BUCKET}/master_monk.png",
+              headers={**HEADERS, "Content-Type": "application/json"},
+              json={"expiresIn": 120},
+              timeout=30,
+          )
+          print("Sign status:", sign_res.status_code, sign_res.text[:200])
+          sign_res.raise_for_status()
+          signed_path = sign_res.json()["signedURL"]
+          img_url = signed_path if signed_path.startswith("http") else f"{SUPABASE_URL}/storage/v1{signed_path}"
+
+          img_res = requests.get(img_url, timeout=60)
+          img_res.raise_for_status()
           with open("master_monk.png", "wb") as f:
-              f.write(r.content)
+              f.write(img_res.content)
+          print("Downloaded master_monk.png:", len(img_res.content), "bytes")
 
           # 2. Generate short English monk podcast script via Gemini
           client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -55,16 +63,13 @@ jobs:
               "(about 75-95 words) on overthinking and inner peace. "
               "Return ONLY plain spoken English text with no stage directions or markdown."
           )
-          resp = client.models.generate_content(
-              model="gemini-2.5-flash",
-              contents=prompt,
-          )
+          resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
           script_text = (resp.text or "").strip()
           if not script_text:
               raise RuntimeError("Empty script returned by Gemini")
-
           with open("script.txt", "w", encoding="utf-8") as f:
               f.write(script_text)
+          print("Generated script words:", len(script_text.split()))
 
           # 3. Generate free calm English male voiceover using Edge TTS
           async def make_tts():
@@ -74,7 +79,8 @@ jobs:
           asyncio.run(make_tts())
 
           # 4. Static-camera vertical MP4 with FFmpeg (no camera movement, no music)
-          out_name = f"monk_podcast_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.mp4"
+          stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+          out_name = f"monk_podcast_{stamp}.mp4"
           subprocess.run([
               "ffmpeg", "-y",
               "-loop", "1", "-i", "master_monk.png",
@@ -96,7 +102,6 @@ jobs:
                       data=f.read(),
                       timeout=120,
                   )
+              print("Upload", fname, up.status_code)
               up.raise_for_status()
-
-          print("Uploaded:", out_name)
           EOF
