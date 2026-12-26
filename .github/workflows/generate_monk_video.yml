@@ -1,0 +1,102 @@
+name: AutoEdit AI - Monk Podcast Generator
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "0 3 * * *" # Runs once daily (adjust as needed)
+
+permissions:
+  contents: read
+
+jobs:
+  build-video:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install system tools & Python packages
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install --upgrade pip
+          pip install edge-tts google-genai requests
+
+      - name: Generate script, voiceover, video & upload to Supabase
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+        run: |
+          python3 - <<'EOF'
+          import os, subprocess, asyncio, requests
+          from datetime import datetime
+          import edge_tts
+          from google import genai
+
+          SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
+          SUPABASE_KEY = os.environ["SUPABASE_SECRET_KEY"]
+          BUCKET = "autoedit-media"
+          HEADERS = {
+              "Authorization": f"Bearer {SUPABASE_KEY}",
+              "apikey": SUPABASE_KEY,
+          }
+
+          # 1. Download master_monk.png from Supabase Storage
+          img_url = f"{SUPABASE_URL}/storage/v1/object/authenticated/{BUCKET}/master_monk.png"
+          r = requests.get(img_url, headers=HEADERS, timeout=60)
+          if r.status_code != 200:
+              img_url = f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/master_monk.png"
+              r = requests.get(img_url, headers=HEADERS, timeout=60)
+          r.raise_for_status()
+          with open("master_monk.png", "wb") as f:
+              f.write(r.content)
+
+          # 2. Generate short English monk podcast script via Gemini
+          client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+          prompt = (
+              "Write a calm, wise Buddhist monk podcast voiceover script in English under 40 seconds "
+              "(about 75-95 words) on overthinking and inner peace. "
+              "Return ONLY plain spoken English text with no stage directions or markdown."
+          )
+          resp = client.models.generate_content(
+              model="gemini-2.5-flash",
+              contents=prompt,
+          )
+          script_text = (resp.text or "").strip()
+          if not script_text:
+              raise RuntimeError("Empty script returned by Gemini")
+
+          with open("script.txt", "w", encoding="utf-8") as f:
+              f.write(script_text)
+
+          # 3. Generate free calm English male voiceover using Edge TTS
+          async def make_tts():
+              communicate = edge_tts.Communicate(script_text, "en-US-ChristopherNeural", rate="-10%")
+              await communicate.save("voice.mp3")
+
+          asyncio.run(make_tts())
+
+          # 4. Static-camera vertical MP4 with FFmpeg (no camera movement, no music)
+          out_name = f"monk_podcast_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.mp4"
+          subprocess.run([
+              "ffmpeg", "-y",
+              "-loop", "1", "-i", "master_monk.png",
+              "-i", "voice.mp3",
+              "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p",
+              "-c:v", "libx264", "-tune", "stillimage", "-preset", "medium", "-crf", "23",
+              "-c:a", "aac", "-b:a", "128k",
+              "-shortest", "-movflags", "+faststart",
+              out_name
+          ], check=True)
+
+          # 5. Upload finished MP4 & script back to Supabase Storage
+          for fname, ctype in [(out_name, "video/mp4"), ("script.txt", "text/plain; charset=utf-8")]:
+              up_url = f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/exports/{fname}"
+              with open(fname, "rb") as f:
+                  up = requests.post(
+                      up_url,
+                      headers={**HEADERS, "Content-Type": ctype, "x-upsert": "true"},
+                      data=f.read(),
+                      timeout=120,
+                  )
+              up.raise_for_status()
+
+          print("Uploaded:", out_name)
+          EOF
