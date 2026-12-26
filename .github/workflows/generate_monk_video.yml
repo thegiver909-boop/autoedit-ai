@@ -14,11 +14,11 @@ jobs:
     steps:
       - name: Install system tools & Python packages
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
           pip install -q --upgrade pip
           pip install -q edge-tts google-genai requests
 
-      - name: Generate script, voiceover, video & upload to Supabase
+      - name: Generate script, voiceover, captions, video & upload to Supabase
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -38,7 +38,7 @@ jobs:
               "apikey": SUPABASE_KEY,
           }
 
-          # 1. Download master_monk.png via normalized signed URL
+          # 1. Download master_monk.png via signed URL
           sign_res = requests.post(
               f"{SUPABASE_URL}/storage/v1/object/sign/{BUCKET}/master_monk.png",
               headers={**HEADERS, "Content-Type": "application/json"},
@@ -61,11 +61,11 @@ jobs:
           with open("master_monk.png", "wb") as f:
               f.write(r.content)
 
-          # 2. Generate short English monk podcast script via Gemini
+          # 2. Generate script
           client = genai.Client(api_key=os.environ["GEMINI_API_KEY"].strip())
           prompt = (
-              "Write a calm, wise Buddhist monk podcast voiceover script in English under 40 seconds "
-              "(about 75-95 words) on overthinking and inner peace. "
+              "Write a calm, grounded Buddhist monk podcast voiceover script in English "
+              "around 35-40 seconds (about 85-105 words) on comparison, overthinking, and inner peace. "
               "Return ONLY plain spoken English text with no stage directions or markdown."
           )
           resp = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
@@ -75,28 +75,82 @@ jobs:
           with open("script.txt", "w", encoding="utf-8") as f:
               f.write(script_text)
 
-          # 3. Generate free calm English male voiceover using Edge TTS
-          async def make_tts():
-              communicate = edge_tts.Communicate(script_text, "en-US-ChristopherNeural", rate="-10%")
-              await communicate.save("voice.mp3")
+          # 3. Voiceover + word-level timestamps -> SRT captions
+          def fmt_srt(ms: int) -> str:
+              h = ms // 3600000
+              m = (ms % 3600000) // 60000
+              s = (ms % 60000) // 1000
+              rem = ms % 1000
+              return f"{h:02d}:{m:02d}:{s:02d},{rem:03d}"
 
-          asyncio.run(make_tts())
+          words = []
+          async def make_tts_and_subs():
+              communicate = edge_tts.Communicate(
+                  script_text,
+                  "en-US-AndrewNeural",
+                  rate="-6%",
+                  pitch="-2Hz",
+              )
+              with open("voice.mp3", "wb") as audio_f:
+                  async for chunk in communicate.stream():
+                      if chunk["type"] == "audio":
+                          audio_f.write(chunk["data"])
+                      elif chunk["type"] == "WordBoundary":
+                          start_ms = int(chunk["offset"] / 10000)
+                          dur_ms = int(chunk["duration"] / 10000)
+                          words.append((start_ms, start_ms + dur_ms, chunk["text"]))
 
-          # 4. Static-camera 9:16 MP4 via FFmpeg (no camera movement, no music)
+          asyncio.run(make_tts_and_subs())
+
+          # Group into 1-2 word punchy blocks (closer to sample pacing)
+          srt_lines = []
+          idx = 1
+          i = 0
+          while i < len(words):
+              chunk = words[i:i+2]
+              start = chunk[0][0]
+              end = max(chunk[-1][1], start + 350)
+              if i + 2 < len(words):
+                  end = min(end, words[i+2][0])
+              text = " ".join(w[2] for w in chunk).upper()
+              srt_lines.append(f"{idx}\n{fmt_srt(start)} --> {fmt_srt(end)}\n{text}\n")
+              idx += 1
+              i += 2
+
+          with open("captions.srt", "w", encoding="utf-8") as f:
+              f.write("\n".join(srt_lines))
+
+          # Probe audio duration for smooth zoompan
+          probe = subprocess.check_output([
+              "ffprobe", "-v", "error", "-show_entries", "format=duration",
+              "-of", "default=noprint_wrappers=1:nokey=1", "voice.mp3"
+          ], text=True).strip()
+          duration = max(5.0, float(probe))
+          fps = 30
+          total_frames = int(duration * fps)
+
+          # 4. Slow 9:16 push-in + burned-in bold green captions
+          vf = (
+              f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+              f"zoompan=z='1+0.08*on/{total_frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps={fps},"
+              f"subtitles=captions.srt:force_style='FontName=DejaVu Sans,FontSize=22,PrimaryColour=&H0000FF00,OutlineColour=&H00000000,BorderStyle=3,Outline=2,Shadow=1,Alignment=2,MarginV=260'"
+          )
+
           stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
           out_name = f"monk_podcast_{stamp}.mp4"
           subprocess.run([
               "ffmpeg", "-y",
-              "-loop", "1", "-i", "master_monk.png",
+              "-i", "master_monk.png",
               "-i", "voice.mp3",
-              "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p",
-              "-c:v", "libx264", "-tune", "stillimage", "-preset", "medium", "-crf", "23",
+              "-vf", vf,
+              "-c:v", "libx264", "-preset", "medium", "-crf", "23",
               "-c:a", "aac", "-b:a", "128k",
-              "-shortest", "-movflags", "+faststart",
+              "-t", str(duration),
+              "-movflags", "+faststart",
               out_name
           ], check=True)
 
-          # 5. Upload finished MP4 & script back to Supabase Storage
+          # 5. Upload MP4 & script to Supabase
           for fname, ctype in [(out_name, "video/mp4"), ("script.txt", "text/plain; charset=utf-8")]:
               up_url = f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/exports/{fname}"
               with open(fname, "rb") as f:
