@@ -30,7 +30,7 @@ jobs:
           import edge_tts
           from google import genai
 
-          SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
+          SUPABASE_URL = os.environ["SUPABASE_URL"].strip().rstrip("/")
           SUPABASE_KEY = os.environ["SUPABASE_SECRET_KEY"].strip()
           BUCKET = "autoedit-media"
           HEADERS = {
@@ -38,30 +38,25 @@ jobs:
               "apikey": SUPABASE_KEY,
           }
 
-          # 1. Download master_monk.png (direct authenticated route first, then normalized signed URL)
-          obj_url = f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/master_monk.png"
-          r = requests.get(obj_url, headers=HEADERS, timeout=60)
-          if r.status_code != 200:
-              sign_res = requests.post(
-                  f"{SUPABASE_URL}/storage/v1/object/sign/{BUCKET}/master_monk.png",
-                  headers={**HEADERS, "Content-Type": "application/json"},
-                  json={"expiresIn": 120},
-                  timeout=30,
-              )
-              sign_res.raise_for_status()
-              data = sign_res.json()
-              signed_path = (data.get("signedURL") or data.get("signedUrl") or "").strip()
-              if signed_path.startswith("http"):
-                  img_url = signed_path
-              else:
-                  signed_path = signed_path.lstrip("/")
-                  if signed_path.startswith("storage/v1/"):
-                      img_url = f"{SUPABASE_URL}/{signed_path}"
-                  elif signed_path.startswith("object/"):
-                      img_url = f"{SUPABASE_URL}/storage/v1/{signed_path}"
-                  else:
-                      img_url = f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/master_monk.png"
-              r = requests.get(img_url, headers=HEADERS, timeout=60)
+          # 1. Download master_monk.png via normalized signed URL
+          sign_res = requests.post(
+              f"{SUPABASE_URL}/storage/v1/object/sign/{BUCKET}/master_monk.png",
+              headers={**HEADERS, "Content-Type": "application/json"},
+              json={"expiresIn": 120},
+              timeout=30,
+          )
+          sign_res.raise_for_status()
+          data = sign_res.json()
+          raw_url = (data.get("signedURL") or data.get("signedUrl") or "").strip()
+          if raw_url.startswith("http"):
+              img_url = raw_url
+          else:
+              clean_path = raw_url.lstrip("/")
+              if not clean_path.startswith("storage/v1/"):
+                  clean_path = f"storage/v1/{clean_path}"
+              img_url = f"{SUPABASE_URL}/{clean_path}"
+
+          r = requests.get(img_url, headers=HEADERS, timeout=60)
           r.raise_for_status()
           with open("master_monk.png", "wb") as f:
               f.write(r.content)
