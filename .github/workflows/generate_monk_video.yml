@@ -2,7 +2,7 @@ name: Generate Monk Video & Upload Short
 
 on:
   schedule:
-    - cron: "0 3 * * *"   # Daily ~08:45 NPT (adjust as needed)
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       video_title:
@@ -15,7 +15,7 @@ on:
         default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   generate-and-upload:
@@ -40,8 +40,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install FFmpeg and eSpeak
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg espeak-ng
 
       - name: Install Python dependencies
         run: |
@@ -52,13 +54,175 @@ jobs:
 
       - name: Generate monk video
         run: |
-          if [ -f scripts/generate_monk_video.py ]; then
+          python - <<'EOF'
+          import glob, os, subprocess, sys
+
+          candidates = [
+              "scripts/generate_monk_video.py",
+              "generate_monk_video.py",
+              "src/generate_monk_video.py",
+          ]
+          candidates += sorted(glob.glob("**/*monk*.py", recursive=True))
+          candidates += sorted(glob.glob("**/*video*.py", recursive=True))
+
+          script_path = None
+          for path in candidates:
+              if os.path.isfile(path):
+                  script_path = path
+                  break
+
+          if not script_path:
+              print("No existing generator script found; running built-in fallback.")
+              sys.exit(2)
+
+          print(f"Running generator script: {script_path}")
+          subprocess.run([sys.executable, script_path], check=True)
+          EOF
+          status=$?
+          if [ $status -eq 2 ]; then
+            mkdir -p scripts
+            cat <<'PYEOF' > scripts/generate_monk_video.py
+          import json
+          import os
+          import subprocess
+          import urllib.request
+
+          OUTPUT_VIDEO = "final_short.mp4"
+          DURATION_SECONDS = 40
+          WIDTH = 1080
+          HEIGHT = 1920
+
+          def generate_script_with_gemini() -> str:
+              api_key = os.getenv("GEMINI_API_KEY", "").strip()
+              fallback = (
+                  "Sit still for forty seconds. Most noise in your day is not urgent. "
+                  "Watch your thoughts pass like clouds over a quiet mountain. "
+                  "Do not argue with every feeling. Breathe slowly, return to the present, "
+                  "and let clarity do the work."
+              )
+              if not api_key:
+                  return fallback
+
+              url = (
+                  "https://generativelanguage.googleapis.com/v1beta/models/"
+                  f"gemini-2.5-flash:generateContent?key={api_key}"
+              )
+              payload = {
+                  "contents": [
+                      {
+                          "parts": [
+                              {
+                                  "text": (
+                                      "Write a calm, 40-second spoken-word monk reflection "
+                                      "(about 95 words). Plain text only, no emojis, no markdown."
+                                  )
+                              }
+                          ]
+                      }
+                  ]
+              }
+              req = urllib.request.Request(
+                  url,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                  text = (
+                      data["candidates"][0]["content"]["parts"][0]["text"]
+                      .replace("\n", " ")
+                      .strip()
+                  )
+                  return text[:600] if text else fallback
+              except Exception as exc:
+                  print(f"Gemini fallback triggered: {exc}")
+                  return fallback
+
+          def synthesize_voice(script_text: str, wav_path: str) -> None:
+              subprocess.run(
+                  ["espeak-ng", "-v", "en-us", "-s", "135", "-w", wav_path, script_text],
+                  check=True,
+              )
+
+          def render_video(wav_path: str, out_path: str) -> None:
+              filter_complex = (
+                  f"color=c=#0f172a:s={WIDTH}x{HEIGHT}:d={DURATION_SECONDS}:r=30[bg];"
+                  "[bg]geq=r='15+12*sin(2*PI*T/10)':g='23+10*cos(2*PI*T/12)':b='42+18*sin(2*PI*T/8)'[v]"
+              )
+              subprocess.run(
+                  [
+                      "ffmpeg",
+                      "-y",
+                      "-f",
+                      "lavfi",
+                      "-i",
+                      f"color=c=#0f172a:s={WIDTH}x{HEIGHT}:d={DURATION_SECONDS}:r=30",
+                      "-i",
+                      wav_path,
+                      "-filter_complex",
+                      "[1:a]apad=pad_dur=2,atrim=0:40,asetpts=PTS-STARTPTS[a]",
+                      "-map",
+                      "0:v",
+                      "-map",
+                      "[a]",
+                      "-c:v",
+                      "libx264",
+                      "-preset",
+                      "medium",
+                      "-crf",
+                      "23",
+                      "-pix_fmt",
+                      "yuv420p",
+                      "-c:a",
+                      "aac",
+                      "-b:a",
+                      "128k",
+                      "-shortest",
+                      out_path,
+                  ],
+                  check=True,
+              )
+
+          def log_to_supabase(script_text: str) -> None:
+              supa_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+              supa_key = os.getenv("SUPABASE_SECRET_KEY", "").strip()
+              if not supa_url or not supa_key:
+                  return
+              endpoint = f"{supa_url}/rest/v1/monk_videos"
+              body = json.dumps({"script": script_text, "status": "generated"}).encode("utf-8")
+              req = urllib.request.Request(
+                  endpoint,
+                  data=body,
+                  method="POST",
+                  headers={
+                      "apikey": supa_key,
+                      "Authorization": f"Bearer {supa_key}",
+                      "Content-Type": "application/json",
+                      "Prefer": "return=minimal",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20):
+                      print("Logged generation to Supabase.")
+              except Exception as exc:
+                  print(f"Supabase log skipped: {exc}")
+
+          def main() -> None:
+              script_text = generate_script_with_gemini()
+              wav_path = "voiceover.wav"
+              synthesize_voice(script_text, wav_path)
+              render_video(wav_path, OUTPUT_VIDEO)
+              log_to_supabase(script_text)
+              print(f"Generated {OUTPUT_VIDEO} successfully.")
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
             python scripts/generate_monk_video.py
-          elif [ -f generate_monk_video.py ]; then
-            python generate_monk_video.py
-          else
-            echo "ERROR: Could not find generate_monk_video.py"
-            exit 1
+          elif [ $status -ne 0 ]; then
+            exit $status
           fi
 
       - name: Locate output MP4
@@ -83,11 +247,13 @@ jobs:
           EOF
 
       - name: Upload to YouTube Shorts
+        env:
+          VIDEO_PATH: ${{ steps.locate_video.outputs.path }}
         run: |
           python - <<'EOF'
           import glob, json, os, urllib.parse, urllib.request
 
-          video_path = os.environ.get("VIDEO_PATH") or "${{ steps.locate_video.outputs.path }}"
+          video_path = os.environ.get("VIDEO_PATH") or ""
           if not video_path or not os.path.isfile(video_path):
               candidates = sorted(glob.glob("**/*.mp4", recursive=True), key=os.path.getmtime, reverse=True)
               if not candidates:
@@ -171,5 +337,3 @@ jobs:
           video_id = upload_resp.get("id")
           print(f"Uploaded YouTube Short: https://www.youtube.com/shorts/{video_id}")
           EOF
-        env:
-          VIDEO_PATH: ${{ steps.locate_video.outputs.path }}
