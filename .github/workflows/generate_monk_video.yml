@@ -1,4 +1,4 @@
-name: AutoEdit AI - Monk Podcast Generator
+name: AutoEdit AI - Semi-Auto Short Pipeline
 
 on:
   workflow_dispatch:
@@ -13,16 +13,6 @@ on:
         required: false
         default: ""
         type: string
-      notes:
-        description: "Optional extra hashtags or notes"
-        required: false
-        default: ""
-        type: string
-      caption:
-        description: "Optional final caption"
-        required: false
-        default: ""
-        type: string
       youtube:
         description: "Publish to YouTube Shorts"
         required: false
@@ -33,17 +23,12 @@ on:
         required: false
         default: "true"
         type: string
-      burn_captions:
-        description: "Burn captions into video"
-        required: false
-        default: "true"
-        type: string
 
 permissions:
   contents: read
 
 jobs:
-  build-video:
+  build-and-caption:
     runs-on: ubuntu-latest
     steps:
       - name: Install FFmpeg & Python requests
@@ -52,25 +37,24 @@ jobs:
           pip install -q --upgrade pip
           pip install -q requests
 
-      - name: Download Flow clips, stitch 9:16 MP4 & upload to Supabase
+      - name: Download 5 clips, stitch 9:16 MP4, auto-write caption & upload
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           BATCH_ID: ${{ github.event.inputs.batch_id }}
           TOPIC: ${{ github.event.inputs.topic }}
-          NOTES: ${{ github.event.inputs.notes }}
-          CAPTION: ${{ github.event.inputs.caption }}
-          YOUTUBE: ${{ github.event.inputs.youtube }}
-          TIKTOK: ${{ github.event.inputs.tiktok }}
         run: |
           python3 - <<'EOF'
-          import os, subprocess, requests
+          import os, json, subprocess, requests
           from datetime import datetime, timezone
 
           SUPABASE_URL = os.environ["SUPABASE_URL"].strip().rstrip("/")
           SUPABASE_KEY = os.environ["SUPABASE_SECRET_KEY"].strip()
+          GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
           BUCKET = "autoedit-media"
           BATCH_ID = os.environ.get("BATCH_ID", "").strip()
+          TOPIC = os.environ.get("TOPIC", "").strip()
           CLIP_FOLDER = f"flow-clips/{BATCH_ID}" if BATCH_ID else "flow-clips"
           CLIPS = ["clip1.mp4", "clip2.mp4", "clip3.mp4", "clip4.mp4", "clip5.mp4"]
           HEADERS = {
@@ -78,9 +62,7 @@ jobs:
               "apikey": SUPABASE_KEY,
           }
 
-          print(f"Batch: {BATCH_ID or 'default'} | Folder: {CLIP_FOLDER}")
-          print(f"Targets -> YouTube: {os.environ.get('YOUTUBE')} | TikTok: {os.environ.get('TIKTOK')}")
-
+          # 1. Download all 5 clips
           downloaded = []
           for name in CLIPS:
               object_path = f"{CLIP_FOLDER}/{name}"
@@ -91,18 +73,11 @@ jobs:
                   timeout=30,
               )
               if sign_res.status_code != 200:
-                  print(f"Skipping missing clip: {object_path} ({sign_res.status_code})")
+                  print(f"Skipping missing clip: {object_path}")
                   continue
               data = sign_res.json()
               raw_url = (data.get("signedURL") or data.get("signedUrl") or "").strip()
-              if raw_url.startswith("http"):
-                  clip_url = raw_url
-              else:
-                  clean_path = raw_url.lstrip("/")
-                  if not clean_path.startswith("storage/v1/"):
-                      clean_path = f"storage/v1/{clean_path}"
-                  clip_url = f"{SUPABASE_URL}/{clean_path}"
-
+              clip_url = raw_url if raw_url.startswith("http") else f"{SUPABASE_URL}/storage/v1/{raw_url.lstrip('/')}"
               r = requests.get(clip_url, headers=HEADERS, timeout=120)
               r.raise_for_status()
               with open(name, "wb") as f:
@@ -110,8 +85,9 @@ jobs:
               downloaded.append(name)
 
           if not downloaded:
-              raise RuntimeError(f"No clips found in Supabase bucket '{BUCKET}/{CLIP_FOLDER}/'.")
+              raise RuntimeError(f"No clips found in {BUCKET}/{CLIP_FOLDER}/")
 
+          # 2. Normalize & stitch into 1080x1920 30fps MP4
           normalized = []
           for name in downloaded:
               norm_name = f"norm_{name}"
@@ -139,14 +115,48 @@ jobs:
               out_name
           ], check=True)
 
-          up_url = f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/exports/{out_name}"
+          # 3. Upload final MP4 to Supabase exports/
           with open(out_name, "rb") as f:
               up = requests.post(
-                  up_url,
+                  f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/exports/{out_name}",
                   headers={**HEADERS, "Content-Type": "video/mp4", "x-upsert": "true"},
                   data=f.read(),
                   timeout=180,
               )
           up.raise_for_status()
-          print(f"Uploaded {out_name} to {BUCKET}/exports/")
+          print(f"Uploaded video: {BUCKET}/exports/{out_name}")
+
+          # 4. Auto-generate Title, Caption & Hashtags via Gemini
+          meta = {
+              "title": TOPIC or "A Quiet Reminder About Overthinking",
+              "caption": "Slow down, breathe, and stop carrying what you cannot control. #mindfulness #innerpeace #overthinking #monkwisdom #shorts",
+          }
+          if GEMINI_KEY:
+              prompt = (
+                  "Write a short, calm viral YouTube Shorts / TikTok title (max 70 chars) "
+                  "and a 2-sentence caption with 5 relevant hashtags for a 40-second monk podcast video "
+                  f"about: {TOPIC or 'overthinking, calm mind, and mental peace'}. "
+                  "Return ONLY valid JSON with keys: title, caption."
+              )
+              g_res = requests.post(
+                  f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_KEY}",
+                  json={"contents": [{"parts": [{"text": prompt}]}]},
+                  timeout=30,
+              )
+              if g_res.ok:
+                  raw_text = g_res.json()["candidates"][0]["content"]["parts"][0]["text"]
+                  clean = raw_text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+                  try:
+                      meta = json.loads(clean)
+                  except Exception:
+                      meta["caption"] = clean
+
+          meta_name = out_name.replace(".mp4", ".json")
+          requests.post(
+              f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/exports/{meta_name}",
+              headers={**HEADERS, "Content-Type": "application/json", "x-upsert": "true"},
+              data=json.dumps(meta, ensure_ascii=False).encode("utf-8"),
+              timeout=30,
+          ).raise_for_status()
+          print(f"Saved auto-caption metadata: {meta}")
           EOF
